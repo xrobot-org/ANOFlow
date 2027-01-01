@@ -9,11 +9,13 @@ depends: []
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
 
+#include "make_sync.hpp"
 #include "message.hpp"
 #include "ramfs.hpp"
 #include "thread.hpp"
@@ -101,6 +103,7 @@ class ANOFlow
       size_t task_stack_depth = 1024)
       : topic_(LibXR::Topic::CreateTopic<Data>(data_topic_name, nullptr, true)),
         uart_(std::addressof(uart)),
+        sync_read_(LibXR::MakeSync(uart_->Read, std::chrono::milliseconds{20})),
         cmd_file_(LibXR::RamFS::CreateFile("ano_flow", CommandFunc, this))
   {
     ramfs.Add(cmd_file_);
@@ -317,13 +320,11 @@ class ANOFlow
 
   static void ThreadFunc(ANOFlow* ano_flow)
   {
-    LibXR::Semaphore read_sem;
     uint8_t byte = 0;
 
     while (true)
     {
-      LibXR::ReadOperation op(read_sem, 20);
-      const auto ans = ano_flow->uart_->Read({&byte, 1}, op);
+      const auto ans = ano_flow->sync_read_(LibXR::RawData{&byte, 1});
       if (ans == LibXR::ErrorCode::OK)
       {
         ano_flow->ParseByte(byte);
@@ -381,6 +382,7 @@ class ANOFlow
   Data data_;
   LibXR::Topic topic_;
   LibXR::UART* uart_;
+  LibXR::SyncTimed<&LibXR::UART::Read> sync_read_;
   LibXR::RamFS::File cmd_file_;
   LibXR::Thread thread_;
 };
