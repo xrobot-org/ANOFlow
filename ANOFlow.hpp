@@ -138,9 +138,9 @@ class ANOFlow
     const bool last_alt_valid = data_.alt_valid;
     const bool last_work_alive = data_.work_alive;
 
-    data_.link_alive = (now_ms - last_link_rx_ms_) < 500U;
-    data_.flow_valid = (now_ms - last_flow_update_ms_) < 500U;
-    data_.alt_valid = (now_ms - last_alt_update_ms_) < 500U;
+    data_.link_alive = has_link_rx_ && ((now_ms - last_link_rx_ms_) < 500U);
+    data_.flow_valid = has_flow_update_ && ((now_ms - last_flow_update_ms_) < 500U);
+    data_.alt_valid = has_alt_update_ && ((now_ms - last_alt_update_ms_) < 500U);
     data_.work_alive = data_.flow_valid && data_.alt_valid;
 
     if (force_publish || last_link_alive != data_.link_alive ||
@@ -156,7 +156,7 @@ class ANOFlow
     uint8_t check_sum1 = 0;
     uint8_t check_sum2 = 0;
 
-    if (data[3] != (len - 6U))
+    if (len < 6U || data[3] != (len - 6U))
     {
       return;
     }
@@ -172,16 +172,27 @@ class ANOFlow
       return;
     }
 
-    last_link_rx_ms_ = LibXR::Thread::GetTime();
+    const uint8_t payload_len = data[3];
+    const uint32_t now_ms = LibXR::Thread::GetTime();
+    last_link_rx_ms_ = now_ms;
+    has_link_rx_ = true;
 
     switch (data[2])
     {
       case 0x51:
       {
+        if (payload_len < 1U)
+        {
+          return;
+        }
         switch (data[4])
         {
           case 0:
           {
+            if (payload_len < 5U)
+            {
+              return;
+            }
             data_.of0_sta = data[5];
             data_.raw_dx = static_cast<int8_t>(data[6]);
             data_.raw_dy = static_cast<int8_t>(data[7]);
@@ -190,16 +201,25 @@ class ANOFlow
           break;
           case 1:
           {
+            if (payload_len < 7U)
+            {
+              return;
+            }
             data_.of1_sta = data[5];
             data_.vel_x_cmps = ReadS16LE(&data[6]);
             data_.vel_y_cmps = ReadS16LE(&data[8]);
             data_.quality = data[10];
             data_.flow_update_count++;
-            last_flow_update_ms_ = last_link_rx_ms_;
+            last_flow_update_ms_ = now_ms;
+            has_flow_update_ = true;
           }
           break;
           case 2:
           {
+            if (payload_len < 15U)
+            {
+              return;
+            }
             data_.of2_sta = data[5];
             data_.vel_x_cmps = ReadS16LE(&data[6]);
             data_.vel_y_cmps = ReadS16LE(&data[8]);
@@ -209,7 +229,8 @@ class ANOFlow
             data_.integral_y = ReadS16LE(&data[16]);
             data_.quality = data[18];
             data_.flow_update_count++;
-            last_flow_update_ms_ = last_link_rx_ms_;
+            last_flow_update_ms_ = now_ms;
+            has_flow_update_ = true;
           }
           break;
           default:
@@ -219,13 +240,22 @@ class ANOFlow
       break;
       case 0x34:
       {
+        if (payload_len < 7U)
+        {
+          return;
+        }
         data_.alt_cm = ReadU32LE(&data[7]);
         data_.alt_update_count++;
-        last_alt_update_ms_ = last_link_rx_ms_;
+        last_alt_update_ms_ = now_ms;
+        has_alt_update_ = true;
       }
       break;
       case 0x01:
       {
+        if (payload_len < 12U)
+        {
+          return;
+        }
         data_.acc[0] = ReadS16LE(&data[4]);
         data_.acc[1] = ReadS16LE(&data[6]);
         data_.acc[2] = ReadS16LE(&data[8]);
@@ -236,6 +266,10 @@ class ANOFlow
       break;
       case 0x04:
       {
+        if (payload_len < 8U)
+        {
+          return;
+        }
         data_.quaternion[0] = static_cast<float>(ReadS16LE(&data[4])) * 0.0001f;
         data_.quaternion[1] = static_cast<float>(ReadS16LE(&data[6])) * 0.0001f;
         data_.quaternion[2] = static_cast<float>(ReadS16LE(&data[8])) * 0.0001f;
@@ -320,19 +354,34 @@ class ANOFlow
 
   static void ThreadFunc(ANOFlow* ano_flow)
   {
-    uint8_t byte = 0;
+    std::array<uint8_t, 64> rx_buf = {};
 
     while (true)
     {
-      const auto ans = ano_flow->sync_read_(LibXR::RawData{&byte, 1});
+      const auto ans = ano_flow->sync_read_(LibXR::RawData{nullptr, 0U});
       if (ans == LibXR::ErrorCode::OK)
       {
-        ano_flow->ParseByte(byte);
+        while (const size_t avail = ano_flow->uart_->Read->Size())
+        {
+          const size_t chunk = LibXR::min(avail, rx_buf.size());
+          if (ano_flow->sync_read_.WithTimeout(std::chrono::milliseconds{0},
+                                               LibXR::RawData{rx_buf.data(), chunk}) !=
+              LibXR::ErrorCode::OK)
+          {
+            break;
+          }
+          for (size_t i = 0; i < chunk; ++i)
+          {
+            ano_flow->ParseByte(rx_buf[i]);
+          }
+          ano_flow->UpdateHealth();
+        }
       }
-      else
+      else if (ans != LibXR::ErrorCode::TIMEOUT)
       {
-        ano_flow->UpdateHealth();
+        LibXR::Thread::Sleep(1);
       }
+      ano_flow->UpdateHealth();
     }
   }
 
@@ -378,6 +427,9 @@ class ANOFlow
   uint32_t last_link_rx_ms_ = 0;
   uint32_t last_flow_update_ms_ = 0;
   uint32_t last_alt_update_ms_ = 0;
+  bool has_link_rx_ = false;
+  bool has_flow_update_ = false;
+  bool has_alt_update_ = false;
   std::array<uint8_t, 64> frame_buffer_ = {};
   Data data_;
   LibXR::Topic topic_;
