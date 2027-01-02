@@ -18,55 +18,66 @@ class LoopbackUART : public LibXR::UART
 {
  public:
   LoopbackUART(LibXR::ReadPort* rx, LibXR::WritePort* tx) : LibXR::UART(rx, tx) {}
-
   LibXR::ErrorCode SetConfig(Configuration, bool) override
   {
     return LibXR::ErrorCode::OK;
   }
 };
 
-void WriteBytes(LibXR::WritePort& port, const uint8_t* data, size_t size)
+void Send(LibXR::WritePort& port, const uint8_t* data, size_t size)
 {
-  LibXR::WritePort::Stream stream(port);
-  assert(stream.Write(LibXR::ConstRawData{data, size}) == LibXR::ErrorCode::OK);
-  assert(stream.Commit() == LibXR::ErrorCode::OK);
+  LibXR::WritePort::Stream s(port);
+  assert(s.Write(LibXR::ConstRawData{data, size}) == LibXR::ErrorCode::OK);
+  assert(s.Commit() == LibXR::ErrorCode::OK);
 }
 
-std::vector<uint8_t> BuildFrame(uint8_t id, const std::vector<uint8_t>& payload)
+std::vector<uint8_t> Frame(uint8_t id, const std::vector<uint8_t>& payload)
 {
-  std::vector<uint8_t> frame;
-  frame.push_back(0xAA);
-  frame.push_back(0x05);
-  frame.push_back(id);
-  frame.push_back(static_cast<uint8_t>(payload.size()));
-  frame.insert(frame.end(), payload.begin(), payload.end());
-  uint8_t s1 = 0;
-  uint8_t s2 = 0;
-  for (uint8_t b : frame)
+  std::vector<uint8_t> f = {0xAA, 0x05, id, static_cast<uint8_t>(payload.size())};
+  f.insert(f.end(), payload.begin(), payload.end());
+  uint8_t s1 = 0, s2 = 0;
+  for (uint8_t b : f)
   {
     s1 = static_cast<uint8_t>(s1 + b);
     s2 = static_cast<uint8_t>(s2 + s1);
   }
-  frame.push_back(s1);
-  frame.push_back(s2);
-  return frame;
+  f.push_back(s1);
+  f.push_back(s2);
+  return f;
+}
+
+template <typename Pred>
+ANOFlow::Data WaitFor(LibXR::Topic::ASyncSubscriber<ANOFlow::Data>& sub, Pred pred)
+{
+  for (int i = 0; i < 100; ++i)
+  {
+    if (sub.Available())
+    {
+      const auto d = sub.GetData();
+      sub.StartWaiting();
+      if (pred(d))
+      {
+        return d;
+      }
+    }
+    LibXR::Thread::Sleep(2);
+  }
+  assert(false && "timeout waiting for ANOFlow sample");
+  return {};
 }
 }  // namespace
 
 int main()
 {
   LibXR::PlatformInit();
-
-  LibXR::Pipe rx_pipe(256);
-  LibXR::Pipe tx_pipe(64);
-  LoopbackUART uart(&rx_pipe.GetReadPort(), &tx_pipe.GetWritePort());
+  LibXR::Pipe rx(256), tx(64);
+  LoopbackUART uart(&rx.GetReadPort(), &tx.GetWritePort());
   LibXR::RamFS ramfs("anoflow_test");
-
   ANOFlow flow(uart, ramfs, "ano_flow_data", 65536U);
   LibXR::Topic::ASyncSubscriber<ANOFlow::Data> sub("ano_flow_data");
   sub.StartWaiting();
 
-  // Before any frame arrives, boot-time health must not report alive.
+  // Boot-time <500 ms must stay offline before any valid frame.
   LibXR::Thread::Sleep(30);
   if (sub.Available())
   {
@@ -75,108 +86,51 @@ int main()
     assert(!d.link_alive && !d.flow_valid && !d.alt_valid && !d.work_alive);
   }
 
-  // A non-flow/non-alt frame (IMU 0x01) must set link_alive only, never
-  // flow_valid/alt_valid/work_alive within the first 500 ms after boot.
-  const auto imu_frame = BuildFrame(0x01, std::vector<uint8_t>(12, 0));
-  WriteBytes(rx_pipe.GetWritePort(), imu_frame.data(), imu_frame.size());
-  bool got_link_only = false;
-  for (int i = 0; i < 100; ++i)
-  {
-    if (sub.Available())
-    {
-      const auto d = sub.GetData();
-      sub.StartWaiting();
-      assert(d.link_alive);
-      assert(!d.flow_valid && !d.alt_valid && !d.work_alive);
-      got_link_only = true;
-      break;
-    }
-    LibXR::Thread::Sleep(2);
-  }
-  assert(got_link_only);
+  // Non-flow/non-alt frame (0x01) lights link_alive only.
+  const auto imu = Frame(0x01, std::vector<uint8_t>(12, 0));
+  Send(rx.GetWritePort(), imu.data(), imu.size());
+  const auto d1 = WaitFor(sub, [](const auto& d) { return d.link_alive; });
+  assert(!d1.flow_valid && !d1.alt_valid && !d1.work_alive);
 
-  // Mode 1 optical-flow frame: vel_x=100, vel_y=-50, quality=80.
-  const auto flow_frame = BuildFrame(0x51, {1, 1, 100, 0, 0xCE, 0xFF, 80});
-  // Altitude frame: alt_cm=123.
-  const auto alt_frame = BuildFrame(0x34, {0, 0, 0, 123, 0, 0, 0});
+  // Mode-1 flow + altitude frames decode and bring work_alive up.
+  const auto fl = Frame(0x51, {1, 1, 100, 0, 0xCE, 0xFF, 80});
+  Send(rx.GetWritePort(), fl.data(), fl.size());
+  const auto d2 = WaitFor(sub, [](const auto& d) { return d.flow_update_count == 1U; });
+  assert(d2.vel_x_cmps == 100 && d2.vel_y_cmps == -50 && d2.quality == 80);
+  assert(d2.link_alive && d2.flow_valid && !d2.alt_valid && !d2.work_alive);
 
-  WriteBytes(rx_pipe.GetWritePort(), flow_frame.data(), flow_frame.size());
-  bool got_flow = false;
-  for (int i = 0; i < 100; ++i)
-  {
-    if (sub.Available())
-    {
-      const auto d = sub.GetData();
-      sub.StartWaiting();
-      if (d.flow_update_count >= 1U)
-      {
-        assert(d.vel_x_cmps == 100);
-        assert(d.vel_y_cmps == -50);
-        assert(d.quality == 80);
-        assert(d.link_alive && d.flow_valid && !d.alt_valid && !d.work_alive);
-        got_flow = true;
-        break;
-      }
-    }
-    LibXR::Thread::Sleep(2);
-  }
-  assert(got_flow);
+  const auto alt = Frame(0x34, {0, 0, 0, 123, 0, 0, 0});
+  Send(rx.GetWritePort(), alt.data(), alt.size());
+  const auto d3 = WaitFor(sub, [](const auto& d) { return d.work_alive; });
+  assert(d3.alt_update_count == 1U && d3.alt_cm == 123U);
 
-  WriteBytes(rx_pipe.GetWritePort(), alt_frame.data(), alt_frame.size());
-  bool got_alive = false;
-  for (int i = 0; i < 100; ++i)
-  {
-    if (sub.Available())
-    {
-      const auto d = sub.GetData();
-      sub.StartWaiting();
-      if (d.alt_update_count >= 1U && d.link_alive && d.flow_valid && d.alt_valid &&
-          d.work_alive)
-      {
-        assert(d.alt_cm == 123U);
-        got_alive = true;
-        break;
-      }
-    }
-    LibXR::Thread::Sleep(2);
-  }
-  assert(got_alive);
-
-  // Short frames with valid checksums must be ignored without reading stale buffer tail
-  // bytes or bumping flow/altitude update counters.
-  const auto short_flow = BuildFrame(0x51, {2, 0});
-  const auto short_alt = BuildFrame(0x34, {1, 2});
-  WriteBytes(rx_pipe.GetWritePort(), short_flow.data(), short_flow.size());
-  WriteBytes(rx_pipe.GetWritePort(), short_alt.data(), short_alt.size());
+  // Truncated valid-checksum frames must not decode stale buffer bytes or bump counts.
+  const auto sf = Frame(0x51, {2, 0}), sa = Frame(0x34, {1, 2});
+  Send(rx.GetWritePort(), sf.data(), sf.size());
+  Send(rx.GetWritePort(), sa.data(), sa.size());
   LibXR::Thread::Sleep(20);
   if (sub.Available())
   {
     const auto d = sub.GetData();
     sub.StartWaiting();
-    assert(d.flow_update_count == 1U);
-    assert(d.alt_update_count == 1U);
+    assert(d.flow_update_count == 1U && d.alt_update_count == 1U);
   }
 
-  // Continuous invalid bytes must still let the 500 ms health timeout expire.
+  // Continuous noise must still expire health flags after 500 ms.
   const uint8_t noise[8] = {0x55, 0x66, 0x77, 0x88, 0x11, 0x22, 0x33, 0x44};
-  bool got_expired = false;
-  for (int i = 0; i < 40; ++i)
+  bool expired = false;
+  for (int i = 0; i < 40 && !expired; ++i)
   {
-    WriteBytes(rx_pipe.GetWritePort(), noise, sizeof(noise));
+    Send(rx.GetWritePort(), noise, sizeof(noise));
     LibXR::Thread::Sleep(20);
     if (sub.Available())
     {
       const auto d = sub.GetData();
       sub.StartWaiting();
-      if (!d.link_alive && !d.flow_valid && !d.alt_valid && !d.work_alive)
-      {
-        got_expired = true;
-        break;
-      }
+      expired = (!d.link_alive && !d.flow_valid && !d.alt_valid && !d.work_alive);
     }
   }
-  assert(got_expired);
-
+  assert(expired);
   std::fflush(nullptr);
   std::_Exit(0);
 }
