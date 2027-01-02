@@ -1,0 +1,4 @@
+add_executable(anoflow_contract_test anoflow_contract_test.cpp)
+target_link_libraries(anoflow_contract_test PRIVATE xr)
+add_test(NAME anoflow_contract_test COMMAND anoflow_contract_test)
+set_tests_properties(anoflow_contract_test PROPERTIES TIMEOUT 10)

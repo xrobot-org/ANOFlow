@@ -8,3 +8,8 @@ file(GLOB MODULE_ANOFLOW_SRC
 )
 
 target_sources(xr PRIVATE ${MODULE_ANOFLOW_SRC})
+
+if(BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
+    include(CTest)
+    add_subdirectory(tests)
+endif()
